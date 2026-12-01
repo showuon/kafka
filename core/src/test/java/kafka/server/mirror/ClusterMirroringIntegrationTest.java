@@ -845,6 +845,31 @@ public class ClusterMirroringIntegrationTest {
     }
 
     @Test
+    void testStopFromFailed() throws Exception {
+        String topic = "stop-from-failed-topic";
+        String mirror = "my-mirror";
+
+        srcAdmin.createTopics(List.of(
+                new NewTopic(topic, 3, (short) 1)
+        )).all().get(10, TimeUnit.SECONDS);
+        produceRecords(srcCluster, topic, 0, 20);
+
+        dstAdmin.createClusterMirror(mirror, Map.of(
+                ClusterMirrorConfig.BOOTSTRAP_SERVERS_CONFIG, srcBootstrapServer
+        ), new CreateClusterMirrorOptions()).all().get(10, TimeUnit.SECONDS);
+        waitForMirrorLagZero(dstAdmin, mirror, topic);
+
+        // Shut down source to trigger FAILED state (previousState=MIRRORING)
+        srcCluster.brokers().values().forEach(KafkaBroker::shutdown);
+        waitForMirrorState(dstAdmin, mirror, FAILED, topic);
+
+        // Stop while in FAILED instead of recovering
+        dstAdmin.stopMirrorTopics(mirror, List.of(topic), new StopMirrorTopicsOptions())
+                .all().get(10, TimeUnit.SECONDS);
+        waitForMirrorState(dstAdmin, mirror, STOPPED, topic);
+    }
+
+    @Test
     void testCreatePartAllowedOnNonMirrorTopic() throws Exception {
         String mirrorTopic = "mirror-topic";
         String nonMirrorTopic = "non-mirror-topic";

@@ -625,7 +625,11 @@ public class MirrorMetadataManager implements MetadataManagerBridge, MetadataPub
         if (currentState == MirrorPartitionState.FAILED) {
             MirrorPartition mp = new MirrorPartition(mirrorName, mirrorCache.getTopicId(tp.topic()), tp.partition());
             MirrorPartitionMetadata mpm = mirrorCache.getPartitionMetadata(mp);
-            transitionTo(mirrorName, Set.of(tp), MirrorPartitionState.FAILED, mpm.errorMessage().orElse(null), mpm.retryAttempt() == NON_RETRYABLE_ERROR);
+            if (stopRequested) {
+                transitionTo(mirrorName, Set.of(tp), MirrorPartitionState.STOPPING, null, false);
+            } else {
+                transitionTo(mirrorName, Set.of(tp), MirrorPartitionState.FAILED, mpm.errorMessage().orElse(null), mpm.retryAttempt() == NON_RETRYABLE_ERROR);
+            }
         } else if (stopRequested) {
             if (currentState != MirrorPartitionState.STOPPED) {
                 transitionTo(mirrorName, Set.of(tp), MirrorPartitionState.STOPPING, null, false);
@@ -1761,7 +1765,8 @@ public class MirrorMetadataManager implements MetadataManagerBridge, MetadataPub
         Set<String> topics = data.topics().stream()
                 .map(StopMirrorTopicsRequestData.TopicMetadata::topicName).collect(Collectors.toSet());
         return validateMirrorStates(data.mirrorName(), topics,
-                Set.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED), false)
+                // FAILED is included so a stop can bypass recovery when previousState is MIRRORING or PAUSED
+                Set.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED, MirrorPartitionState.FAILED), false)
             .handle((result, ex) -> {
                 if (ex != null) {
                     log.error("Failed to validate stop mirror states", ex);
