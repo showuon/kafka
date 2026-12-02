@@ -160,7 +160,9 @@ public class MirrorLeaderCache {
                 return existing;
             }
             return new MirrorPartitionMetadata.Builder(existing)
-                    .withFailedStateReset()
+                    .withErrorMessage(Optional.empty())
+                    .withRetryAttempt((short) 0)
+                    .withPreviousState(MirrorPartitionState.UNKNOWN)
                     .build();
         });
     }
