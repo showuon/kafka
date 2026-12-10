@@ -18,9 +18,9 @@
 package org.apache.kafka.clients.admin;
 
 import org.apache.kafka.common.KafkaFuture;
-import org.apache.kafka.common.LastMirror;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.annotation.InterfaceStability;
+import org.apache.kafka.common.mirror.LastMirror;
 
 import java.util.Collections;
 import java.util.Map;

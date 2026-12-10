@@ -47,7 +47,7 @@ import org.apache.kafka.common.requests.FetchRequest.PartitionData
 import org.apache.kafka.common.requests.ProduceResponse.PartitionResponse
 import org.apache.kafka.common.requests._
 import org.apache.kafka.common.utils.{Exit, Time, Utils}
-import org.apache.kafka.common._
+import org.apache.kafka.common.{mirror, _}
 import org.apache.kafka.coordinator.transaction.{AddPartitionsToTxnConfig, TransactionLogConfig}
 import org.apache.kafka.image.{LocalReplicaChanges, MetadataImage, TopicsDelta}
 import org.apache.kafka.metadata.LeaderConstants.NO_LEADER
@@ -2699,7 +2699,7 @@ class ReplicaManager(val config: KafkaConfig,
     }
   }
 
-  def truncateForMirrorAlignment(epochsOffset: util.Map[TopicPartition, LastMirror], callback: Consumer[TopicPartition]): Unit = {
+  def truncateForMirrorAlignment(epochsOffset: util.Map[TopicPartition, mirror.LastMirror], callback: Consumer[TopicPartition]): Unit = {
     epochsOffset.forEach((tp, offsetEpoch) => {
       getLog(tp).map(log => {
         val endOffsetForEpoch = log.endOffsetForEpoch(offsetEpoch.epoch())

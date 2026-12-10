@@ -16,9 +16,9 @@
  */
 package org.apache.kafka.coordinator.mirror;
 
-import org.apache.kafka.common.LastMirror;
 import org.apache.kafka.common.message.ReadMirrorStatesResponseData;
 import org.apache.kafka.common.message.WriteMirrorStatesResponseData;
+import org.apache.kafka.common.mirror.LastMirror;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataDelta;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.server.mirror.MirrorPartition;

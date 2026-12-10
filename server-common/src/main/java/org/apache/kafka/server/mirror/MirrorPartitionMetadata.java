@@ -16,7 +16,7 @@
  */
 package org.apache.kafka.server.mirror;
 
-import org.apache.kafka.common.LastMirror;
+import org.apache.kafka.common.mirror.LastMirror;
 
 import java.util.Objects;
 import java.util.Optional;
