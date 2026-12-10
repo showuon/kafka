@@ -338,15 +338,15 @@ public class ClusterMirrorCoordinatorShard implements CoordinatorShard<Coordinat
         // Tracks in-flight state across partitions within this request so that a second write
         // to the same partition sees the result of the first, without mutating the timeline maps
         Map<MirrorPartition, PendingPartitionState> pendingStates = new HashMap<>();
-        stateWrites.forEach((topic, partitions) -> partitions.forEach(partition -> {
-            TopicPartition tp = new TopicPartition(topic, partition.partition());
-            if (partition.state() != null && partition.state() != MirrorPartitionState.UNKNOWN) {
+        stateWrites.forEach((topic, writes) -> writes.forEach(write -> {
+            TopicPartition tp = new TopicPartition(topic, write.partition());
+            if (write.state() != null && write.state() != MirrorPartitionState.UNKNOWN) {
                 try {
                     CoordinatorResult<MirrorPartitionMetadata, CoordinatorRecord> result =
-                            writePartitionState(mirrorName, tp, partition.state(),
-                                    partition.leaderEpoch(), partition.stateEpoch(),
-                                    partition.errorMessage(), partition.nonRetryable(),
-                                    partition.resetRetries(), pendingStates);
+                            writePartitionState(mirrorName, tp, write.state(),
+                                    write.leaderEpoch(), write.stateEpoch(),
+                                    write.errorMessage(), write.nonRetryable(),
+                                    write.resetRetries(), pendingStates);
                     records.addAll(result.records());
                     results.put(tp, new PartitionWriteResult(Errors.NONE, result.response()));
                 } catch (FencedLeaderEpochException e) {
@@ -363,12 +363,12 @@ public class ClusterMirrorCoordinatorShard implements CoordinatorShard<Coordinat
                     return;
                 }
             }
-            LastMirror lm = partition.lastMirror();
+            LastMirror lm = write.lastMirror();
             if (lm != null && (lm.epoch() != -1 || lm.offset() != -1)) {
                 try {
                     CoordinatorResult<MirrorPartitionMetadata, CoordinatorRecord> lmeResult =
                             writeLastMirrorEpoch(mirrorName, tp, lm,
-                                    partition.leaderEpoch(), partition.stateEpoch(), pendingStates);
+                                    write.leaderEpoch(), write.stateEpoch(), pendingStates);
                     records.addAll(lmeResult.records());
                     results.put(tp, new PartitionWriteResult(Errors.NONE, lmeResult.response()));
                 } catch (FencedLeaderEpochException e) {

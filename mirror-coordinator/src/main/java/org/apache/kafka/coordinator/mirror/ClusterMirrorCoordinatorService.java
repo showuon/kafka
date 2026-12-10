@@ -412,11 +412,11 @@ public class ClusterMirrorCoordinatorService implements ClusterMirrorCoordinator
         // Phase 2: Issue batched write operations to each coordinator shard.
         // All state writes for a given shard are persisted in a single operation.
         List<CompletableFuture<Map<TopicPartition, ClusterMirrorCoordinatorShard.PartitionWriteResult>>> futures = new ArrayList<>();
-        byCoordPartition.forEach((cp, states) -> {
+        byCoordPartition.forEach((cp, writes) -> {
             TopicPartition mirrorStateTp = new TopicPartition(MIRROR_STATE_TOPIC_NAME, cp);
             futures.add(runtime.scheduleWriteOperation("write-mirror-states", mirrorStateTp,
                 Duration.ofMillis(mirrorConfig.coordinatorWriteTimeoutMs()),
-                shard -> shard.writePartitionStates(mirrorName, states)));
+                shard -> shard.writePartitionStates(mirrorName, writes)));
         });
 
         // Phase 3: Wait for all shard writes to complete, then merge results by topic.

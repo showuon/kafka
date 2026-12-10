@@ -61,27 +61,21 @@ public final class MirrorPartitionFSM {
     private MirrorPartitionFSM() { }
 
     /**
-     * Checks whether a transition from {@code currentState} to {@code targetState} is valid. The coordinator enforces
-     * it when writing a transition (through {@link MirrorPartitionMetadata#applyStateTransition}), and the broker uses
-     * it to validate admin requests, so that they cannot drift apart.
+     * Checks whether a transition from {@code currentState} to {@code targetState} is valid. Enforced by the
+     * coordinator when writing a transition (through {@link MirrorPartitionMetadata#applyStateTransition}) and
+     * by the broker when validating admin requests, so the two cannot drift apart.
      *
-     * <p>Self-transitions are always valid because they are used when a new leader takes over a partition and needs to
-     * reassert the current state (write the state again with its leader epoch), to update mirror metadata without
-     * changing state (repeated failures, retry resets), to re-trigger side effects on the same leader (mirror config
-     * change that requires a reconnect) and for idempotence (resend after an ambiguous failure).
+     * <p>Self-transitions are always valid. They let a new leader reassert the current state with its epoch,
+     * update mirror metadata without changing state (repeated failures, retry resets), re-trigger side effects
+     * (e.g. a mirror config change that requires a reconnect), and resend after an ambiguous failure.
      *
-     * <p>The previous state is needed because {@code FAILED} is a single state for failures in any other state,
-     * while the ways out of it depend on where the partition failed: recovery must resume the work that failed
-     * (e.g. alignment or stopping), and stopping depends on what there is to clean up ({@code STOPPING} after
-     * mirroring, {@code STOPPED} directly after alignment). Recording the previous state avoids one failed state
-     * per origin. It is ignored when the current state is not {@code FAILED}.
+     * <p>{@code FAILED} is a single state for failures in any other state, but the ways out of it depend on where
+     * the partition failed. Recording the previous state avoids one failed state per origin. It is ignored unless
+     * the current state is {@code FAILED}.
      *
-     * <p>A partition in {@code LOG_ALIGNMENT}, or in {@code FAILED} whose previous state was {@code LOG_ALIGNMENT},
-     * may transition directly to {@code STOPPED}, abandoning the alignment. Alignment needs the source cluster to
-     * progress, and nothing has been mirrored since the last stop (no fetchers, no mirrored records, last mirror
-     * epoch unchanged), so there is nothing to clean up. This way the partition can be stopped (and the mirror
-     * deleted) while the source cluster is unreachable. Otherwise, a partition cannot transition directly to
-     * {@code STOPPED}; it must go through {@code STOPPING} first to ensure the cleanup sequence runs.
+     * <p>Direct transitions to {@code STOPPED} are valid only from {@code STOPPING}, and from {@code LOG_ALIGNMENT},
+     * which abandons an alignment with nothing to clean up: nothing has been mirrored since the last stop, so the
+     * partition can be stopped even while the source cluster is unreachable.
      *
      * @param previousState   the state recorded before entering {@code FAILED}.
      * @param currentState    the current state.
@@ -136,22 +130,19 @@ public final class MirrorPartitionFSM {
     }
 
     /**
-     * Returns the transition that moves a partition towards the desired state of its topic, or empty if there is none.
-     * The broker leading the partition uses it to reconcile the desired state, both when it changes and whenever the
-     * partition reaches a state from which a previously requested change can be applied.
+     * Returns the transition that moves a partition towards the desired state of its topic, or empty if the
+     * partition is already there or no valid transition exists from the current state. The broker leading the
+     * partition uses it for reconciliation, both when the desired state changes and whenever the partition
+     * reaches a state from which a parked request can be applied.
      *
-     * <p>The desired state is the intent of the last admin request on the topic (start, stop, pause or resume),
-     * recorded in the {@code __cluster_metadata} log by the controller, while the current state is where the partition
-     * is, recorded in the {@code __mirror_state} log by the coordinator. Both are needed because the same current state
-     * calls for a different step depending on the intent (e.g. {@code MIRRORING} moves to {@code PAUSING} for a pause,
-     * to {@code STOPPING} for a stop, and stays for a resume), and because a request cannot always be applied right
-     * away (transient states, failures): the desired state is the durable record of the intent, which reconciliation
-     * applies until the partition gets there.
+     * <p>The desired state is the intent of the last admin request (start, stop, pause, resume), recorded
+     * durably by the controller, while the current state is where the partition is. Both are needed because
+     * the next step depends on the intent (e.g. MIRRORING moves to PAUSING for a pause, to STOPPING for a
+     * stop, and stays for a resume), and because a request made during a transient or FAILED state may only
+     * become applicable once the partition progresses or recovers (e.g. a pause during EPOCH_FENCING waits
+     * for MIRRORING).
      *
-     * <p>Next state could be empty when the partition is already there, or it must first reach a state from which the
-     * desired one can be applied (e.g. a pause requested during {@code EPOCH_FENCING} waits for {@code MIRRORING}, and
-     * a resume requested during {@code FAILED} waits for the recovery to {@code PAUSED}). The returned transition is
-     * always valid and never a self-transition.
+     * <p>The returned transition is always valid and never a self-transition.
      *
      * @param previousState the state recorded before entering {@code FAILED}.
      * @param currentState  the current state.

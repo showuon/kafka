@@ -22,7 +22,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * An immutable snapshot of the mirror metadata of a partition.
+ * An immutable snapshot of the metadata of a mirror partition.
  *
  * <p>{@link #applyStateTransition} computes the metadata after a transition (error message, retry attempt count,
  * previous state), which the coordinator applies when writing a new state to {@code __mirror_state} log.
@@ -165,11 +165,12 @@ public record MirrorPartitionMetadata(
      * leaving {@code FAILED} for a state other than the previous one, e.g. a stop that bypasses recovery),
      * clears all error fields, so that a later failure starts a fresh retry sequence.
      *
-     * <p>On self-transitions, only clears the error message.
-     *
-     * <p>Successful operation in a steady state (e.g. {@code MIRRORING}) does not produce a state change, so the
-     * retry count must be reset explicitly by the caller through {@code resetRetries}. The same applies to manual
-     * recovery, which writes the previous state but must not inherit an exhausted retry count.
+     * <p>During a self-transition (e.g. a successful fetch while {@code MIRRORING}), the retry metadata is
+     * preserved: intermittent errors would otherwise be forgotten on every success and never exhaust the
+     * max attempts. A caller that deems the partition fully recovered must therefore set {@code resetRetries},
+     * which happens in two cases: the metadata manager clears leftover failure metadata after a successful fetch,
+     * and it starts a fresh retry sequence when a recover request moves a {@code FAILED} partition back to its
+     * previous state.
      *
      * @param current            the metadata before the transition.
      * @param targetState        the target state of the transition.
@@ -203,7 +204,8 @@ public record MirrorPartitionMetadata(
             );
         }
 
-        Optional<String> newErrorMessage;
+        Optional<String> newErrorMessage = targetState == MirrorPartitionState.FAILED
+                ? errorMessage : Optional.empty();
         short newRetryAttempt = current.retryAttempt();
         MirrorPartitionState newPreviousState = current.previousState();
 
@@ -211,8 +213,6 @@ public record MirrorPartitionMetadata(
             if (maxRetryAttempts < 0) {
                 throw new IllegalArgumentException("maxRetryAttempts must be non-negative");
             }
-
-            newErrorMessage = errorMessage;
 
             if (nonRetryable || current.retryAttempt() == NON_RETRYABLE_ERROR) {
                 newRetryAttempt = NON_RETRYABLE_ERROR;
@@ -223,29 +223,15 @@ public record MirrorPartitionMetadata(
             if (current.state() != MirrorPartitionState.FAILED) {
                 newPreviousState = current.state();
             }
-
-        } else if (current.state() == MirrorPartitionState.FAILED && targetState == current.previousState()) {
-            // Automatic retry: keep retryAttempt and previousState so that consecutive failures accumulate
-            // towards the max retry attempts, regardless of the state being recovered to
-            newErrorMessage = Optional.empty();
-
-        } else if (current.state() != targetState) {
-            // Real progress, or leaving FAILED for a different state (e.g. stop bypassing recovery):
-            // reset retry metadata to avoid inheriting exhausted or non-retryable counts
-            newErrorMessage = Optional.empty();
-            newRetryAttempt = (short) 0;
-            newPreviousState = MirrorPartitionState.UNKNOWN;
-
         } else {
-            // Self-transition: retry metadata is preserved unless explicitly reset below
-            newErrorMessage = Optional.empty();
-        }
-
-        // Explicit reset when no state change marks success (e.g. fetch success while MIRRORING, manual
-        // recovery). Ignored when entering FAILED, where the retry count comes from the failure sequence.
-        if (resetRetries && targetState != MirrorPartitionState.FAILED) {
-            newRetryAttempt = (short) 0;
-            newPreviousState = MirrorPartitionState.UNKNOWN;
+            boolean automaticRetry = current.state() == MirrorPartitionState.FAILED
+                    && targetState == current.previousState();
+            // Retry metadata is kept on automatic retry and on steady-state self-transitions.
+            // It is cleared on any other transition, or when explicitly reset.
+            if (resetRetries || (current.state() != targetState && !automaticRetry)) {
+                newRetryAttempt = (short) 0;
+                newPreviousState = MirrorPartitionState.UNKNOWN;
+            }
         }
 
         return new Builder(current)
