@@ -74,7 +74,6 @@ class MirrorPartitionFSMTest {
                 Arguments.of(MIRRORING, STOPPING),
                 Arguments.of(PAUSED, STOPPING),
                 Arguments.of(STOPPING, STOPPED),
-                // Abandoning the alignment, which needs the source cluster: nothing was mirrored since the last stop
                 Arguments.of(LOG_ALIGNMENT, STOPPED)
         );
     }
@@ -131,38 +130,78 @@ class MirrorPartitionFSMTest {
 
     static Stream<Arguments> nextStates() {
         return Stream.of(
-                // Stop
+                // STOP
+                // Stop while mirroring: the cleanup sequence must run before the steady state
                 Arguments.of(UNKNOWN, MIRRORING, STOPPED, Optional.of(STOPPING)),
+                // Stop while paused: fetchers are already down, but the configured-state cleanup still applies
                 Arguments.of(UNKNOWN, PAUSED, STOPPED, Optional.of(STOPPING)),
+                // Stop during alignment: nothing was mirrored, so there is nothing to clean up
                 Arguments.of(UNKNOWN, LOG_ALIGNMENT, STOPPED, Optional.of(STOPPED)),
+                // Stop request arrives while a mirroring partition is failing: resume the work, then stop it
+                // (stop is preferred over recovery, which could fail again)
                 Arguments.of(MIRRORING, FAILED, STOPPED, Optional.of(STOPPING)),
+                // Same as above, failed from PAUSED: still has cleanup to run
                 Arguments.of(PAUSED, FAILED, STOPPED, Optional.of(STOPPING)),
+                // Failed during alignment: abandon the alignment directly, nothing to clean up
                 Arguments.of(LOG_ALIGNMENT, FAILED, STOPPED, Optional.of(STOPPED)),
+                // Failed while stopping: recovery resumes the interrupted stop, so the cleanup completes
                 Arguments.of(STOPPING, FAILED, STOPPED, Optional.of(STOPPING)),
+                // Failed during epoch fencing: cannot stop from fencing recovery, park until MIRRORING
                 Arguments.of(EPOCH_FENCING, FAILED, STOPPED, Optional.empty()),
+                // Failed with no previous state recorded: nowhere to go, park until manual recovery
                 Arguments.of(UNKNOWN, FAILED, STOPPED, Optional.empty()),
+                // Stop during epoch fencing: park until the fencing recovery reaches MIRRORING
                 Arguments.of(UNKNOWN, EPOCH_FENCING, STOPPED, Optional.empty()),
+                // Stop during ULE recovery: park until recovery reaches MIRRORING
                 Arguments.of(UNKNOWN, ULE_RECOVERY, STOPPED, Optional.empty()),
+                // Stop during pausing: park until the partition reaches PAUSED
                 Arguments.of(UNKNOWN, PAUSING, STOPPED, Optional.empty()),
+                // Stop already in progress, driven by its own side effects, reconciliation stays out of it
                 Arguments.of(UNKNOWN, STOPPING, STOPPED, Optional.empty()),
+                // Already stopped
                 Arguments.of(UNKNOWN, STOPPED, STOPPED, Optional.empty()),
+                // Never started and not associated with a mirror topic: no direct transition to STOPPED exists
                 Arguments.of(UNKNOWN, UNKNOWN, STOPPED, Optional.empty()),
-                // Pause
+                // Failed during ULE recovery: cannot stop from ULE recovery, park until MIRRORING
+                Arguments.of(ULE_RECOVERY, FAILED, STOPPED, Optional.empty()),
+                // PAUSE
+                // Pause while mirroring: stop the fetchers through PAUSING
                 Arguments.of(UNKNOWN, MIRRORING, PAUSED, Optional.of(PAUSING)),
+                // Pause in progress: park until the partition reaches PAUSED
                 Arguments.of(UNKNOWN, PAUSING, PAUSED, Optional.empty()),
+                // Already paused, so there is nothing to do
                 Arguments.of(UNKNOWN, PAUSED, PAUSED, Optional.empty()),
+                // Pause during epoch fencing: park until the recovery reaches MIRRORING
                 Arguments.of(UNKNOWN, EPOCH_FENCING, PAUSED, Optional.empty()),
+                // Pause on a stopped topic: needs a start first, which a pause request does not trigger
                 Arguments.of(UNKNOWN, STOPPED, PAUSED, Optional.empty()),
+                // Pause request while a mirroring partition is failing: park until recovery returns to MIRRORING
                 Arguments.of(MIRRORING, FAILED, PAUSED, Optional.empty()),
-                // Mirror (start or resume)
+                // MIRROR (START or RESUME)
+                // Resume a paused mirror: alignment already completed, so go straight to MIRRORING
                 Arguments.of(UNKNOWN, PAUSED, MIRRORING, Optional.of(MIRRORING)),
+                // Restart a stopped mirror: the log must be realigned with the source first
                 Arguments.of(UNKNOWN, STOPPED, MIRRORING, Optional.of(LOG_ALIGNMENT)),
+                // First start of a never-aligned partition
                 Arguments.of(UNKNOWN, UNKNOWN, MIRRORING, Optional.of(LOG_ALIGNMENT)),
+                // Already mirroring
                 Arguments.of(UNKNOWN, MIRRORING, MIRRORING, Optional.empty()),
+                // Alignment in progress: it completes on its own, without a new transition
                 Arguments.of(UNKNOWN, LOG_ALIGNMENT, MIRRORING, Optional.empty()),
+                // Resume during pausing: park until the partition reaches PAUSED
                 Arguments.of(UNKNOWN, PAUSING, MIRRORING, Optional.empty()),
+                // Resume request while a paused partition is failing: park until the recovery to PAUSED
                 Arguments.of(PAUSED, FAILED, MIRRORING, Optional.empty()),
+                // Resume request while a mirroring partition keeps failing (e.g. fetch errors): parking is
+                // what keeps the automatic retry alive, until recovery succeeds and the fetchers restart
+                Arguments.of(MIRRORING, FAILED, MIRRORING, Optional.empty()),
+                // Resume during epoch fencing: park until the recovery reaches MIRRORING
+                Arguments.of(UNKNOWN, EPOCH_FENCING, MIRRORING, Optional.empty()),
+                // Resume requested while a stop is in progress: park until the partition reaches STOPPED
+                // (the stop is not interrupted by a start request)
+                Arguments.of(UNKNOWN, STOPPING, MIRRORING, Optional.empty()),
                 // Topic no longer associated with a mirror
+                // Steady states and the initial state have no next step towards dissociation
                 Arguments.of(UNKNOWN, STOPPED, UNKNOWN, Optional.empty()),
                 Arguments.of(UNKNOWN, PAUSED, UNKNOWN, Optional.empty()),
                 Arguments.of(UNKNOWN, UNKNOWN, UNKNOWN, Optional.empty())
@@ -176,6 +215,7 @@ class MirrorPartitionFSMTest {
                 for (MirrorPartitionState desiredState : MirrorPartitionState.values()) {
                     MirrorPartitionFSM.nextState(previousState, currentState, desiredState).ifPresent(target -> {
                         String transition = previousState + "/" + currentState + " -> " + target + " for " + desiredState;
+                        // The returned transition is always valid and never a self-transition
                         assertNotEquals(currentState, target, "Self-transition " + transition);
                         assertTrue(MirrorPartitionFSM.isValidTransition(previousState, currentState, target),
                                 "Invalid transition " + transition);

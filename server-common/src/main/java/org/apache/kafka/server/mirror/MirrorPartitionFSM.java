@@ -19,7 +19,14 @@ package org.apache.kafka.server.mirror;
 import java.util.Optional;
 
 /**
- * The finite state machine (FSM) of a mirror partition, as defined in KIP-1279.
+ * The finite state machine (FSM) of a mirror partition, as defined in KIP-1279. The transition graph is
+ * defined by {@link #isValidTransition} alone: the diagrams below depict it, and every consumer (coordinator
+ * enforcement, broker reconciliation, admin validation, {@link #nextState}) consults the graph through that method.
+ *
+ * <p>Steady states are {@code MIRRORING}, {@code PAUSED} and {@code STOPPED}, where the partition rests until
+ * an admin request or a failure moves it. Every other state except {@code FAILED} is transient: it runs a task
+ * that completes on its own towards a steady state (e.g. {@code PAUSING} pauses the fetchers and writes
+ * {@code PAUSED} when done), whereas {@code FAILED} recovers to its previous state.
  *
  * <p>The transitions between states other than {@code FAILED} are:
  * <pre>{@code
@@ -61,21 +68,22 @@ public final class MirrorPartitionFSM {
     private MirrorPartitionFSM() { }
 
     /**
-     * Checks whether a transition from {@code currentState} to {@code targetState} is valid. Enforced by the
-     * coordinator when writing a transition (through {@link MirrorPartitionMetadata#applyStateTransition}) and
-     * by the broker when validating admin requests, so the two cannot drift apart.
+     * Checks whether the edge from {@code currentState} to {@code targetState} exists in the transition graph,
+     * i.e. whether the transition is valid. Enforced by the coordinator when writing a transition (through
+     * {@link MirrorPartitionMetadata#applyStateTransition}) and by the broker when validating admin requests,
+     * so the two cannot drift apart.
      *
      * <p>Self-transitions are always valid. They let a new leader reassert the current state with its epoch,
      * update mirror metadata without changing state (repeated failures, retry resets), re-trigger side effects
      * (e.g. a mirror config change that requires a reconnect), and resend after an ambiguous failure.
      *
-     * <p>{@code FAILED} is a single state for failures in any other state, but the ways out of it depend on where
-     * the partition failed. Recording the previous state avoids one failed state per origin. It is ignored unless
-     * the current state is {@code FAILED}.
-     *
      * <p>Direct transitions to {@code STOPPED} are valid only from {@code STOPPING}, and from {@code LOG_ALIGNMENT},
      * which abandons an alignment with nothing to clean up: nothing has been mirrored since the last stop, so the
      * partition can be stopped even while the source cluster is unreachable.
+     *
+     * <p>{@code FAILED} is a single state for failures in any other state, but the ways out of it depend on where
+     * the partition failed. Recording the previous state avoids one failed state per origin. It is ignored unless
+     * the current state is {@code FAILED}.
      *
      * @param previousState   the state recorded before entering {@code FAILED}.
      * @param currentState    the current state.
@@ -131,18 +139,19 @@ public final class MirrorPartitionFSM {
 
     /**
      * Returns the transition that moves a partition towards the desired state of its topic, or empty if the
-     * partition is already there or no valid transition exists from the current state. The broker leading the
-     * partition uses it for reconciliation, both when the desired state changes and whenever the partition
-     * reaches a state from which a parked request can be applied.
+     * partition is already there or no valid transition exists from the current state. It routes over the
+     * graph defined by {@link #isValidTransition}, but adds policy on top: the broker leading the partition
+     * uses it for reconciliation, both when the desired state changes and whenever the partition reaches a
+     * state from which a parked request can be applied.
      *
-     * <p>The desired state is the intent of the last admin request (start, stop, pause, resume), recorded
-     * durably by the controller, while the current state is where the partition is. Both are needed because
-     * the next step depends on the intent (e.g. MIRRORING moves to PAUSING for a pause, to STOPPING for a
-     * stop, and stays for a resume), and because a request made during a transient or FAILED state may only
-     * become applicable once the partition progresses or recovers (e.g. a pause during EPOCH_FENCING waits
-     * for MIRRORING).
+     * <p>The desired state is the intent of the last admin request (start, stop, pause, resume), recorded durably
+     * by the controller, while the current state is where the partition is. Both are needed because the next step
+     * depends on the intent (e.g. MIRRORING moves to PAUSING for a pause, to STOPPING for a stop, and stays for a
+     * resume), and because the partition is not always steerable: while it is in a transient or FAILED state, the
+     * transition belongs to the running task or to the recovery, so a request must wait for the partition to
+     * progress or recover (e.g. a pause during EPOCH_FENCING waits for MIRRORING).
      *
-     * <p>The returned transition is always valid and never a self-transition.
+     * <p>Invariant: The returned transition is always valid and never a self-transition.
      *
      * @param previousState the state recorded before entering {@code FAILED}.
      * @param currentState  the current state.
@@ -163,6 +172,9 @@ public final class MirrorPartitionFSM {
                 }
                 yield Optional.empty();
             }
+            // Unlike the STOPPED case, the source sets below also encode park policy, not just graph
+            // validity: the edge is returned only when no running task (transient state, shutdown or
+            // FAILED recovery) owns the next transition, so delegating to isValidTransition would race it.
             case PAUSED -> currentState == MirrorPartitionState.MIRRORING
                     ? Optional.of(MirrorPartitionState.PAUSING) : Optional.empty();
             case MIRRORING -> switch (currentState) {

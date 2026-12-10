@@ -24,10 +24,6 @@ import java.util.Optional;
 /**
  * An immutable snapshot of the metadata of a mirror partition.
  *
- * <p>{@link #applyStateTransition} computes the metadata after a transition (error message, retry attempt count,
- * previous state), which the coordinator applies when writing a new state to {@code __mirror_state} log.
- * Which transitions are allowed is defined by {@link MirrorPartitionFSM}.
- *
  * @param state          The {@link MirrorPartitionState}.
  * @param stateEpoch     The current state epoch for the partition, which tells when the cached metadata
  *                       can be safely updated.

@@ -331,7 +331,7 @@ class MirrorPartitionMetadataTest {
 
         assertEquals(MirrorPartitionState.STOPPING, failed.previousState());
 
-        // Recovery resumes the interrupted stopping procedure.
+        // Recovery resumes the interrupted stopping procedure
         MirrorPartitionMetadata stopping = transition(failed, MirrorPartitionState.STOPPING, 2);
 
         assertEquals(MirrorPartitionState.STOPPING, stopping.state());
@@ -464,13 +464,13 @@ class MirrorPartitionMetadataTest {
 
         assertEquals(expectedRetryAfterFailure, failed.retryAttempt());
 
-        // Recovery preserves the retry metadata.
+        // Recovery preserves the retry metadata
         MirrorPartitionMetadata recovered = transition(failed, MirrorPartitionState.MIRRORING, 2);
 
         assertEquals(expectedRetryAfterFailure, recovered.retryAttempt());
         assertEquals(MirrorPartitionState.MIRRORING, recovered.previousState());
 
-        // A subsequent transition to another non-FAILED state resets retry metadata.
+        // A subsequent transition to another non-FAILED state resets retry metadata
         MirrorPartitionMetadata progressing = transition(recovered, MirrorPartitionState.EPOCH_FENCING, 3);
 
         assertEquals(MirrorPartitionState.EPOCH_FENCING, progressing.state());
