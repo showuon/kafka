@@ -18,13 +18,13 @@ package kafka.server.mirror
 
 import kafka.cluster.Partition
 import kafka.server._
-import kafka.server.mirror.MirrorMetadataManager.LEADER_EPOCH_BUMP_THRESHOLD
+import kafka.server.mirror.MirrorMetadataUtils.LEADER_EPOCH_BUMP_THRESHOLD
 import org.apache.kafka.common.errors.{MirrorLeaderEpochExceededException, MirrorPartitionStaleMetadataException}
 import org.apache.kafka.common.message.FetchResponseData
 import org.apache.kafka.common.record.Records
 import org.apache.kafka.common.requests.FetchResponse
 import org.apache.kafka.common.{Node, TopicPartition}
-import kafka.server.mirror.MirrorLeaderCache.SourceClusterLeader
+import MirrorMetadataCache.SourceClusterLeader
 import org.apache.kafka.server.mirror.MirrorPartitionState
 import org.apache.kafka.server.common.OffsetAndEpoch
 import org.apache.kafka.server.{LeaderEndPoint, PartitionFetchState}
@@ -46,7 +46,7 @@ class MirrorFetcherThread(name: String,
                           logPrefix: String,
                           mirrorName: String,
                           mirrorFetchBackoffMs: Int,
-                          mirrorCache: Option[MirrorLeaderCache] = None)
+                          mirrorCache: Option[MirrorMetadataCache] = None)
   extends AbstractFetcherThread(name = name,
                                 clientId = name,
                                 leader = leader,
@@ -133,7 +133,7 @@ class MirrorFetcherThread(name: String,
         s"exceeds destination leader epoch $destinationLeaderEpoch for partition $topicPartition")
     } else {
       replicaMgr.mirrorManager.foreach { mmm =>
-        mmm.maybeClearFailedStateAndPersist(mirrorName, topicPartition)
+        mmm.maybeResetRetries(mirrorName, topicPartition)
 
         // Proactively bump destination's epoch if batches are approaching the current epoch.
         // This avoids fencing events from natural leadership changes on source.
@@ -201,7 +201,7 @@ class MirrorFetcherThread(name: String,
   override protected def addFetcherForPartitions(partitionAndOffsets: Map[TopicPartition, InitialFetchState]): Unit = {
     mirrorCache.foreach { cache =>
       partitionAndOffsets.foreach { case (tp, state) =>
-        cache.updateSourceClusterLeader(mirrorName, tp,
+        cache.updateSourceLeader(mirrorName, tp,
           new SourceClusterLeader(Optional.of(new Node(state.leader.id(),
             state.leader.host(), state.leader.port())), state.currentLeaderEpoch))
       }
@@ -214,7 +214,7 @@ class MirrorFetcherThread(name: String,
                                         leaderNode: Optional[Node],
                                         leaderEpoch: Int): Unit = {
     mirrorCache.foreach(cache => {
-      val currentLeader = cache.getSourceClusterLeader(mirrorName, partition)
+      val currentLeader = cache.getSourceLeader(mirrorName, partition)
       // The leader node might be empty when election is in process
       val node: Optional[Node] = if (leaderNode.isPresent)
         leaderNode
@@ -229,7 +229,7 @@ class MirrorFetcherThread(name: String,
       else
         leaderEpoch
 
-      cache.updateSourceClusterLeader(mirrorName, partition, new SourceClusterLeader(node, epoch))
+      cache.updateSourceLeader(mirrorName, partition, new SourceClusterLeader(node, epoch))
     })
   }
 
@@ -272,7 +272,7 @@ class MirrorFetcherThread(name: String,
 
   override def mirrorLeaderEpochFromSource(tp: TopicPartition): Option[Int] = {
     mirrorCache.flatMap(cache => {
-      val sourceLeader = cache.getSourceClusterLeader(mirrorName, tp)
+      val sourceLeader = cache.getSourceLeader(mirrorName, tp)
       if (sourceLeader.isPresent) Some(sourceLeader.get().leaderEpoch())
       else None
     })

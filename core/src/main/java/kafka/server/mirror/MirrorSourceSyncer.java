@@ -69,12 +69,11 @@ import org.apache.kafka.common.requests.DeleteAclsRequest;
 import org.apache.kafka.common.requests.IncrementalAlterConfigsRequest;
 import org.apache.kafka.common.resource.ResourceType;
 import org.apache.kafka.common.security.auth.SecurityProtocol;
-import org.apache.kafka.common.utils.LogContext;
-import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.coordinator.mirror.ClusterMirrorConfig;
 import org.apache.kafka.coordinator.mirror.ClusterMirrorConfig.MirrorAclRule;
 import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.TopicImage;
+import org.apache.kafka.metadata.MetadataCache;
 import org.apache.kafka.metadata.authorizer.StandardAcl;
 import org.apache.kafka.server.common.ControllerRequestCompletionHandler;
 import org.apache.kafka.server.common.NodeToControllerChannelManager;
@@ -83,6 +82,7 @@ import org.apache.kafka.server.mirror.MirrorPartition;
 import org.apache.kafka.server.mirror.MirrorPartitionMetadata;
 import org.apache.kafka.server.mirror.MirrorPartitionState;
 import org.apache.kafka.server.util.KafkaScheduler;
+import org.apache.kafka.server.util.PatternUtils;
 import org.apache.kafka.storage.internals.log.UnifiedLog;
 
 import com.google.re2j.Pattern;
@@ -114,11 +114,12 @@ import java.util.stream.Collectors;
 import scala.Option;
 
 import static org.apache.kafka.clients.CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG;
-import static org.apache.kafka.common.internals.Topic.MIRROR_STATE_TOPIC_NAME;
 
 /**
- * Periodically syncs source cluster metadata on every broker.
- * Created by MirrorMetadataManager.
+ * Periodically syncs source cluster metadata for every configured mirror. Every broker validates the source cluster id,
+ * refreshes source topic metadata and leaders, creates or scales mirror topics, and fails partitions whose source topic
+ * was deleted. The broker leading the mirror's {@code __mirror_state} partition also syncs topic configs, group offsets
+ * and ACLs, keeps destination leader epochs ahead of the source, and applies the topic include and exclude patterns.
  */
 @SuppressWarnings({"ClassDataAbstractionCoupling", "ClassFanOutComplexity"})
 class MirrorSourceSyncer {
@@ -128,15 +129,16 @@ class MirrorSourceSyncer {
 
     private final Supplier<ReplicaManager> replicaManagerSupplier;
     private final NodeToControllerChannelManager controllerClient;
-    private final MirrorLeaderCache mirrorCache;
+    private final MirrorMetadataCache mirrorCache;
+    private final MetadataCache metadataCache;
     private final TransitionHandler transitionHandler;
-    private final Consumer<String> tombstoneWriter;
+    private final Consumer<String> deletedMirrorCleaner;
     private final Supplier<CompletableFuture<Set<String>>> localCoordinatorMirrorNames;
     private final EpochBumpHandler epochBumpHandler;
 
     private final KafkaScheduler periodicScheduler;
     private final KafkaScheduler onDemandScheduler;
-    private volatile MetadataImage metadataImage = MetadataImage.EMPTY;
+    private final Supplier<MetadataImage> metadataImageSupplier;
     private volatile ScheduledFuture<?> periodicTaskSchedule;
 
     private final ConcurrentHashMap<String, CompletableFuture<List<SourceTopicMetadata>>>
@@ -158,30 +160,32 @@ class MirrorSourceSyncer {
         KafkaConfig brokerConfig,
         Supplier<ReplicaManager> replicaManagerSupplier,
         NodeToControllerChannelManager controllerClient,
-        MirrorLeaderCache mirrorCache,
+        MirrorMetadataCache mirrorCache,
+        MetadataCache metadataCache,
+        Supplier<MetadataImage> metadataImageSupplier,
         TransitionHandler transitionHandler,
-        Consumer<String> tombstoneWriter,
+        Consumer<String> deletedMirrorCleaner,
         Supplier<CompletableFuture<Set<String>>> localCoordinatorMirrorNames,
         EpochBumpHandler epochBumpHandler
     ) {
         this.brokerConfig = brokerConfig;
         this.nodeId = brokerConfig.nodeId();
-        String name = "[" + MirrorSourceSyncer.class.getSimpleName() + " brokerId=" + nodeId + "] ";
-        this.log = new LogContext(name).logger(MirrorSourceSyncer.class);
+        this.log = MirrorMetadataUtils.logContext(MirrorSourceSyncer.class, nodeId)
+                .logger(MirrorSourceSyncer.class);
 
         this.replicaManagerSupplier = replicaManagerSupplier;
         this.controllerClient = controllerClient;
         this.mirrorCache = mirrorCache;
+        this.metadataCache = metadataCache;
+        this.metadataImageSupplier = metadataImageSupplier;
         this.transitionHandler = transitionHandler;
-        this.tombstoneWriter = tombstoneWriter;
+        this.deletedMirrorCleaner = deletedMirrorCleaner;
         this.localCoordinatorMirrorNames = localCoordinatorMirrorNames;
         this.epochBumpHandler = epochBumpHandler;
 
-        this.periodicScheduler = new KafkaScheduler(1, true, "mirror-syncer-per");
-        this.periodicScheduler.startup();
-
+        // Started by startup, when the coordinator starts up
+        this.periodicScheduler = new KafkaScheduler(1, true, "mirror-syncer-per-");
         this.onDemandScheduler = new KafkaScheduler(1, true, "mirror-syncer-ond-");
-        this.onDemandScheduler.startup();
 
         this.metricsGroup = new KafkaMetricsGroup(MirrorSourceSyncer.class);
         this.metadataRefreshError = metricsGroup.newMeter("TopicMetadataRefreshError", "errors", TimeUnit.SECONDS);
@@ -192,7 +196,9 @@ class MirrorSourceSyncer {
     }
 
     void startup() {
-        scheduleSourceClusterMetadataSync(brokerConfig.mirrorConfig().metadataRefreshIntervalMs());
+        periodicScheduler.startup();
+        onDemandScheduler.startup();
+        scheduleSourceClusterMetadataSync(brokerConfig.mirrorBrokerConfig().metadataRefreshIntervalMs());
     }
 
     void shutdown() {
@@ -219,20 +225,40 @@ class MirrorSourceSyncer {
         metricsGroup.removeMetric("AclSyncError");
     }
 
-    void updateMetadataImage(MetadataImage newImage) {
-        this.metadataImage = newImage;
+    private boolean isSyncLeaderFor(String mirrorName) {
+        return MirrorMetadataUtils.isMirrorSyncLeader(metadataImageSupplier.get(), mirrorName,
+                brokerConfig.mirrorBrokerConfig().stateTopicNumPartitions(), nodeId);
     }
 
-    private boolean isSyncLeaderFor(String mirrorName) {
-        MetadataImage image = metadataImage;
-        if (image.topics().getTopic(MIRROR_STATE_TOPIC_NAME) != null) {
-            int partition = Utils.abs(mirrorName.hashCode())
-                    % brokerConfig.mirrorConfig().stateTopicNumPartitions();
-            int leader = image.topics().getTopic(MIRROR_STATE_TOPIC_NAME)
-                    .partitions().get(partition).leader;
-            return leader == nodeId;
+    /**
+     * Moves the partitions this broker leads of the given topics to {@code FAILED} with a non-retryable error,
+     * skipping those that already failed for good.
+     *
+     * @return the partitions moved to {@code FAILED}.
+     */
+    private Set<TopicPartition> failPartitionsPermanently(String mirrorName, Collection<String> topics, String errorMessage) {
+        MetadataImage image = metadataImageSupplier.get();
+        Set<TopicPartition> partitions = new HashSet<>();
+        for (String topic : topics) {
+            TopicImage topicImage = image.topics().getTopic(topic);
+            if (topicImage == null) {
+                continue;
+            }
+            MirrorMetadataUtils.getPartitionsLedBy(topicImage, nodeId).forEach(tp -> {
+                MirrorPartitionMetadata mpm = mirrorCache.getMetadata(
+                        new MirrorPartition(mirrorName, topicImage.id(), tp.partition()));
+                if (mpm.isNonRetryableFailure()) {
+                    log.debug("Skipping transition to FAILED state for partition {}. Reason: Already in this state due to: {}.",
+                            tp, mpm.errorMessage().orElse("Unknown"));
+                } else {
+                    partitions.add(tp);
+                }
+            });
         }
-        return false;
+        if (!partitions.isEmpty()) {
+            transitionHandler.transitionTo(mirrorName, partitions, MirrorPartitionState.FAILED, errorMessage, true);
+        }
+        return partitions;
     }
 
     Admin getOrCreateSourceAdmin(String mirrorName) {
@@ -240,7 +266,7 @@ class MirrorSourceSyncer {
             srcAdmins = new ConcurrentHashMap<>();
         }
         return srcAdmins.computeIfAbsent(mirrorName, k -> {
-            Properties props = mirrorCache.getResourceConfig(new ConfigResource(ConfigResource.Type.CLUSTER_MIRROR, k));
+            Properties props = metadataCache.config(new ConfigResource(ConfigResource.Type.CLUSTER_MIRROR, k));
             if (!props.containsKey(BOOTSTRAP_SERVERS_CONFIG)) {
                 throw new MirrorConfigNotAvailableException(BOOTSTRAP_SERVERS_CONFIG + " is not available");
             }
@@ -269,7 +295,7 @@ class MirrorSourceSyncer {
             Properties props = buildDestAdminClientProps(brokerConfig);
             if (props.getProperty(BOOTSTRAP_SERVERS_CONFIG).endsWith(":0")) {
                 ListenerName listenerName = brokerConfig.mirrorAdminListenerName();
-                mirrorCache.getAliveBrokerNode(nodeId, listenerName).ifPresent(node ->
+                metadataCache.getAliveBrokerNode(nodeId, listenerName).ifPresent(node ->
                         props.put(BOOTSTRAP_SERVERS_CONFIG, node.host() + ":" + node.port()));
             }
             dstAdmin = Admin.create(props);
@@ -322,7 +348,7 @@ class MirrorSourceSyncer {
 
     private void updateMirrorTopicMetrics(String mirrorName) {
         metricsGroup.newGauge("MirrorTopicCount",
-                () -> mirrorCache.getMirrorTopics(mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING)).size(),
+                () -> MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING)).size(),
                 Map.of("mirrorName", mirrorName));
     }
 
@@ -335,19 +361,8 @@ class MirrorSourceSyncer {
         return srcAdmin.listGroups(options).all()
                 .get(brokerConfig.requestTimeoutMs(), TimeUnit.MILLISECONDS).stream()
                 .map(GroupListing::groupId)
-                .filter(id -> groupsIncludePattern == null || groupsIncludePattern.matcher(id).matches())
-                .filter(id -> groupsExcludePattern == null || !groupsExcludePattern.matcher(id).matches())
+                .filter(id -> PatternUtils.isIncluded(id, groupsIncludePattern, groupsExcludePattern))
                 .toList();
-    }
-
-    // ==== SCHEDULING =================================================================================================
-
-    /** Schedules an on-demand source topic metadata sync for the given mirror. */
-    void scheduleOnceSourceTopicMetadataSync(String mirrorName) {
-        if (!pendingTopicMetadataSyncs.containsKey(mirrorName)) {
-            onDemandScheduler.scheduleOnce("source-topic-metadata-sync",
-                    () -> syncSourceTopicMetadata(mirrorName));
-        }
     }
 
     /** Schedules the periodic source metadata sync at the given interval. */
@@ -357,17 +372,23 @@ class MirrorSourceSyncer {
             oldFuture.cancel(false);
         }
         periodicTaskSchedule = periodicScheduler.schedule("source-cluster-sync",
-                this::doSourceClusterMetadataSync, intervalMs, intervalMs);
+                this::syncSourceClusterMetadata, intervalMs, intervalMs);
         log.info("Scheduled source cluster sync with interval {} ms", intervalMs);
     }
 
-    // ==== OPERATIONS =================================================================================================
+    /** Schedules an on-demand source topic metadata sync for the given mirror. */
+    void scheduleOnceSourceTopicMetadataSync(String mirrorName) {
+        if (!pendingTopicMetadataSyncs.containsKey(mirrorName)) {
+            onDemandScheduler.scheduleOnce("source-topic-metadata-sync",
+                    () -> syncSourceTopicMetadata(mirrorName));
+        }
+    }
 
     /** Runs a full source cluster metadata sync. */
-    private void doSourceClusterMetadataSync() {
+    private void syncSourceClusterMetadata() {
         retryPendingTombstoneWrites();
 
-        Set<String> mirrors = mirrorCache.getConfiguredMirrorNames();
+        Set<String> mirrors = MirrorMetadataUtils.getConfiguredMirrors(metadataImageSupplier.get());
         if (mirrors.isEmpty()) {
             return;
         }
@@ -410,7 +431,7 @@ class MirrorSourceSyncer {
             }
         }
         try {
-            var result = doSyncSourceTopicMetadata(mirrorName);
+            var result = fetchAndProcessSourceTopicMetadata(mirrorName);
             future.complete(result);
             return result;
         } catch (Exception e) {
@@ -432,12 +453,11 @@ class MirrorSourceSyncer {
 
         try {
             log.info("Syncing source topic configs, groups offsets and ACLs for mirror {}", mirrorName);
-            ClusterMirrorConfig mirrorConfig = ClusterMirrorConfig.fromProperties(
-                    mirrorCache.getResourceConfig(new ConfigResource(ConfigResource.Type.CLUSTER_MIRROR, mirrorName)));
+            ClusterMirrorConfig mirrorConfig = MirrorMetadataUtils.getMirrorConfig(metadataCache, mirrorName);
             syncTopicConfigs(mirrorName, mirrorConfig);
             syncGroupOffsets(mirrorName, mirrorConfig);
             syncAcls(mirrorName, mirrorConfig);
-            if (!mirrorCache.getMirrorTopics(mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING)).isEmpty()) {
+            if (!MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING)).isEmpty()) {
                 epochBumpHandler.maybeBumpLeaderEpochs(mirrorName, sourceTopicMetadata, Set.of());
             }
             discoverTopicsByPattern(mirrorName, mirrorConfig);
@@ -458,11 +478,11 @@ class MirrorSourceSyncer {
             if (localMirrorNames == null || localMirrorNames.isEmpty()) {
                 return;
             }
-            Set<String> configuredMirrors = mirrorCache.getConfiguredMirrorNames();
+            Set<String> configuredMirrors = MirrorMetadataUtils.getConfiguredMirrors(metadataImageSupplier.get());
             for (String mirrorName : localMirrorNames) {
                 if (!configuredMirrors.contains(mirrorName)) {
                     log.info("Found orphaned coordinator state for deleted mirror {}. Writing tombstones.", mirrorName);
-                    tombstoneWriter.accept(mirrorName);
+                    deletedMirrorCleaner.accept(mirrorName);
                     metricsGroup.removeMetric("MirrorTopicCount", Map.of("mirrorName", mirrorName));
                 }
             }
@@ -475,7 +495,7 @@ class MirrorSourceSyncer {
             var clusterResult = srcAdmin.describeCluster();
             String newClusterId = clusterResult.clusterId().get(brokerConfig.requestTimeoutMs(), TimeUnit.MILLISECONDS);
             if (newClusterId != null && !newClusterId.isEmpty()) {
-                String previousClusterId = mirrorCache.getSourceClusterId(mirrorName);
+                String previousClusterId = MirrorMetadataUtils.getSourceClusterId(metadataCache, mirrorName);
                 if (previousClusterId != null && !previousClusterId.equals(newClusterId)) {
                     String errMsg = "Source cluster ID changed for mirror " + mirrorName
                             + ": expected " + previousClusterId + ", got " + newClusterId
@@ -483,31 +503,8 @@ class MirrorSourceSyncer {
                             + "Moving all partitions to non-retryable failed state.";
                     log.error(errMsg);
 
-                    Set<String> mirrorTopics = mirrorCache.getMirrorTopics(mirrorName,
-                            EnumSet.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED));
-                    if (!mirrorTopics.isEmpty()) {
-                        Set<TopicPartition> mirrorLeaderPartitions = new HashSet<>();
-                        for (String topic : mirrorTopics) {
-                            TopicImage topicImage = metadataImage.topics().getTopic(topic);
-                            if (topicImage != null) {
-                                topicImage.partitions().forEach((partitionId, partition) -> {
-                                    if (partition.leader == nodeId) {
-                                        MirrorPartition key = new MirrorPartition(mirrorName, topicImage.id(),  partitionId);
-                                        MirrorPartitionMetadata mpm = MirrorPartitionMetadata.orEmpty(mirrorCache.getPartitionMetadata(key));
-                                        if (mpm.state() == MirrorPartitionState.FAILED && mpm.retryAttempt() == MirrorPartitionMetadata.NON_RETRYABLE_ERROR) {
-                                            log.debug("Skipping transition to FAILED state for partition {}-{}. Reason: Already in this state due to: {}.",
-                                                    topic, partitionId, mpm.errorMessage().orElse("Unknown"));
-                                        } else {
-                                            mirrorLeaderPartitions.add(new TopicPartition(topic, partitionId));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        if (!mirrorLeaderPartitions.isEmpty()) {
-                            transitionHandler.transitionTo(mirrorName, mirrorLeaderPartitions, MirrorPartitionState.FAILED, errMsg, true);
-                        }
-                    }
+                    failPartitionsPermanently(mirrorName, MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(),
+                            mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED)), errMsg);
                 }
             }
         } catch (IllegalStateException e) {
@@ -518,8 +515,8 @@ class MirrorSourceSyncer {
         }
     }
 
-    private List<SourceTopicMetadata> doSyncSourceTopicMetadata(String mirrorName) {
-        Set<String> topics = mirrorCache.getMirrorTopics(mirrorName,
+    private List<SourceTopicMetadata> fetchAndProcessSourceTopicMetadata(String mirrorName) {
+        Set<String> topics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName,
                 EnumSet.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED));
         if (topics.isEmpty()) {
             return List.of();
@@ -566,19 +563,14 @@ class MirrorSourceSyncer {
         sourceTopicMetadata.forEach(ti -> {
             int sourcePartitionCount = ti.partitions().size();
 
-            ti.partitions().forEach(pi -> {
-                if (pi.leader() != null) {
-                    mirrorCache.updateSourceClusterLeader(mirrorName, pi.topicPartition(),
-                            new MirrorLeaderCache.SourceClusterLeader(Optional.of(pi.leader()), pi.leaderEpoch().orElse(0)));
-                }
-            });
+            ti.partitions().forEach(pi -> cacheSourceLeader(mirrorName, pi.topicPartition(), pi.leader(), pi.leaderEpoch()));
 
             // Pre-KIP-516 sources (Kafka < 2.8) return ZERO_UUID; fall back to name-based lookup.
             // Name-based lookup cannot detect topic delete-and-recreate on the source. If this
             // happens, the operator must stop mirroring and delete the destination topic manually.
             TopicImage destTopic = !ti.topicId().equals(Uuid.ZERO_UUID)
-                    ? metadataImage.topics().getTopic(ti.topicId())
-                    : metadataImage.topics().getTopic(ti.topic());
+                    ? metadataImageSupplier.get().topics().getTopic(ti.topicId())
+                    : metadataImageSupplier.get().topics().getTopic(ti.topic());
 
             if (destTopic != null && destTopic.partitions().size() < sourcePartitionCount) {
                 createPartitionsTopics.add(new CreatePartitionsRequestData.CreatePartitionsTopic()
@@ -587,7 +579,7 @@ class MirrorSourceSyncer {
                         .setAssignments(null)
                 );
             } else if (destTopic == null &&
-                    metadataImage.topics().getTopic(ti.topic()) == null &&
+                    metadataImageSupplier.get().topics().getTopic(ti.topic()) == null &&
                     ti.exists() && sourcePartitionCount > 0) {
                 if (pendingTopicCreations.add(ti.topic())) {
                     creatableTopics.add(new CreateTopicsRequestData.CreatableTopic()
@@ -598,11 +590,11 @@ class MirrorSourceSyncer {
                                     ti.topicId().equals(Uuid.ZERO_UUID) ? Uuid.randomUuid() : ti.topicId())));
                 }
             } else if (destTopic == null &&
-                    metadataImage.topics().getTopic(ti.topic()) != null &&
+                    metadataImageSupplier.get().topics().getTopic(ti.topic()) != null &&
                     ti.exists()) {
                 log.error("Topic {} exists on destination cluster with ID {} but source cluster has ID {}. "
                                 + "Delete the topic on destination and let auto-creation recreate it with the correct ID.",
-                        ti.topic(), metadataImage.topics().getTopic(ti.topic()).id(), ti.topicId());
+                        ti.topic(), metadataImageSupplier.get().topics().getTopic(ti.topic()).id(), ti.topicId());
             }
         });
 
@@ -677,6 +669,11 @@ class MirrorSourceSyncer {
      * during transient metadata unavailability (e.g. unclean leader election on ZK sources).
      */
     private void maybeFailDeletedTopics(String mirrorName, List<SourceTopicMetadata> sourceTopicMetadata) {
+        // TODO: ZK sources can transiently report an existing topic as missing in both describeTopics and listTopics
+        //  (e.g. during unclean leader election or controller failover), and two observations one sync apart can both
+        //  see it, failing the partition permanently (sporadic ule_convergence system test failures). For sources with
+        //  topic IDs, use describeTopics(TopicCollection.ofTopicIds(...)), which only returns UnknownTopicIdException
+        //  for a topic that was actually deleted.
         List<String> deletedSourceTopicNames = new ArrayList<>(sourceTopicMetadata.stream()
                 .filter(ti -> !ti.exists())
                 .map(SourceTopicMetadata::topic).toList());
@@ -696,28 +693,16 @@ class MirrorSourceSyncer {
             return;
         }
 
-        Set<String> allMirrorTopics = mirrorCache.getMirrorTopics(mirrorName,
+        Set<String> allMirrorTopics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName,
                 EnumSet.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED));
         allMirrorTopics.forEach(name -> {
             if (deletedSourceTopicNames.contains(name)) {
                 Set<String> topics = sourceDeletions.get(mirrorName);
                 if (topics != null && topics.contains(name)) {
                     topics.remove(name);
-                    TopicImage topicImage = metadataImage.topics().getTopic(name);
-                    if (topicImage != null) {
-                        topicImage.partitions().forEach((partitionId, partition) -> {
-                            if (partition.leader == nodeId) {
-                                MirrorPartition key = new MirrorPartition(mirrorName, topicImage.id(), partitionId);
-                                MirrorPartitionMetadata mpm = MirrorPartitionMetadata.orEmpty(mirrorCache.getPartitionMetadata(key));
-                                if (mpm.state() == MirrorPartitionState.FAILED && mpm.retryAttempt() == MirrorPartitionMetadata.NON_RETRYABLE_ERROR) {
-                                    log.debug("Skipping transition to FAILED state for partition {}. Already in this state due to: {}", name, partition, mpm.errorMessage().orElse("Unknown"));
-                                } else {
-                                    log.info("Detected topic {} deleted in source cluster {}, marking partitions as failed (non retryable).", name, mirrorName);
-                                    transitionHandler.transitionTo(mirrorName, Set.of(new TopicPartition(name, partitionId)),
-                                            MirrorPartitionState.FAILED, "The source topic is deleted", true);
-                                }
-                            }
-                        });
+                    if (!failPartitionsPermanently(mirrorName, Set.of(name), "The source topic is deleted").isEmpty()) {
+                        log.info("Detected topic {} deleted in source cluster {}, marking partitions as failed (non retryable).",
+                                name, mirrorName);
                     }
                 } else {
                     log.debug("Topic {} not found in source cluster {}, pending deletion confirmation on next sync", name, mirrorName);
@@ -735,7 +720,7 @@ class MirrorSourceSyncer {
     private void syncTopicConfigs(String mirrorName, ClusterMirrorConfig mirrorConfig) {
         Admin srcAdmin = getOrCreateSourceAdmin(mirrorName);
 
-        Set<String> topics = mirrorCache.getMirrorTopics(mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
+        Set<String> topics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
         log.debug("Describing topic configs for topics {}", topics);
 
         Collection<ConfigResource> resources = topics.stream()
@@ -760,7 +745,7 @@ class MirrorSourceSyncer {
 
         sourceConfigs.forEach((resource, config) -> {
             if (resource.type() == ConfigResource.Type.TOPIC) {
-                Properties props = mirrorCache.getTopicConfig(resource.name());
+                Properties props = metadataCache.topicConfig(resource.name());
                 Map<String, String> conChange = new HashMap<>();
 
                 config.entries().forEach(entry -> {
@@ -822,7 +807,7 @@ class MirrorSourceSyncer {
     private void syncGroupOffsets(String mirrorName, ClusterMirrorConfig mirrorConfig) {
         Admin srcAdmin = getOrCreateSourceAdmin(mirrorName);
 
-        Set<String> mirrorTopics = mirrorCache.getMirrorTopics(mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
+        Set<String> mirrorTopics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
         if (mirrorTopics.isEmpty()) {
             return;
         }
@@ -1045,6 +1030,10 @@ class MirrorSourceSyncer {
         Admin srcAdmin = getOrCreateSourceAdmin(mirrorName);
 
         try {
+            // TODO: all source ACLs are read in a single DescribeAcls response, and all changes are sent in one CreateAcls
+            //  and one DeleteAcls request. The controller rejects an operation with more than 10000 records
+            //  (MAX_RECORDS_PER_USER_OP), so large ACL sets never sync and only the error metric shows it. Read and
+            //  apply ACLs in batches.
             Collection<AclBinding> sourceAcls = srcAdmin.describeAcls(AclBindingFilter.ANY)
                     .values().get(brokerConfig.requestTimeoutMs(), TimeUnit.MILLISECONDS);
 
@@ -1074,7 +1063,7 @@ class MirrorSourceSyncer {
     private SourceAclChanges detectAclChanges(List<AclBinding> sourceAcls) {
         var addACLsList = new ArrayList<AclBinding>();
         var deleteACLsList = new ArrayList<AclBinding>();
-        var current = metadataImage.acls().acls().values();
+        var current = metadataImageSupplier.get().acls().acls().values();
 
         sourceAcls.forEach(acl -> {
             if (current.stream().map(StandardAcl::toBinding).noneMatch(a -> a.equals(acl))) {
@@ -1082,7 +1071,7 @@ class MirrorSourceSyncer {
             }
         });
 
-        metadataImage.acls().acls().values().forEach(acl -> {
+        metadataImageSupplier.get().acls().acls().values().forEach(acl -> {
             if (acl.resourceType() != ResourceType.CLUSTER_MIRROR && !sourceAcls.contains(acl.toBinding())) {
                 deleteACLsList.add(acl.toBinding());
             }
@@ -1137,7 +1126,7 @@ class MirrorSourceSyncer {
 
         Admin srcAdmin = getOrCreateSourceAdmin(mirrorName);
 
-        Set<String> configuredTopics = mirrorCache.getMirrorTopics(mirrorName,
+        Set<String> configuredTopics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName,
                 EnumSet.of(MirrorPartitionState.MIRRORING, MirrorPartitionState.PAUSED, MirrorPartitionState.STOPPED));
         final Pattern topicsExcludePattern = mirrorConfig.topicsExcludePattern();
 
@@ -1147,8 +1136,7 @@ class MirrorSourceSyncer {
                     .names().get(brokerConfig.requestTimeoutMs(), TimeUnit.MILLISECONDS);
 
             List<String> candidates = allSourceTopics.stream()
-                    .filter(name -> topicsIncludePattern.matcher(name).matches())
-                    .filter(name -> topicsExcludePattern == null || !topicsExcludePattern.matcher(name).matches())
+                    .filter(name -> PatternUtils.isIncluded(name, topicsIncludePattern, topicsExcludePattern))
                     .filter(name -> !configuredTopics.contains(name))
                     .toList();
 
@@ -1201,9 +1189,9 @@ class MirrorSourceSyncer {
         Pattern excludePattern = mirrorConfig.topicsExcludePattern();
         if (excludePattern == null) return;
 
-        Set<String> activeTopics = mirrorCache.getMirrorTopics(mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
+        Set<String> activeTopics = MirrorMetadataUtils.getMirrorTopics(metadataImageSupplier.get(), mirrorName, EnumSet.of(MirrorPartitionState.MIRRORING));
         Set<String> excludedTopics = activeTopics.stream()
-                .filter(topic -> excludePattern.matcher(topic).matches())
+                .filter(topic -> !PatternUtils.isIncluded(topic, null, excludePattern))
                 .collect(Collectors.toSet());
 
         if (excludedTopics.isEmpty()) return;
@@ -1230,12 +1218,16 @@ class MirrorSourceSyncer {
      * syncSourceTopicState populates the cache.
      */
     private void cacheSourceLeaders(String mirrorName, Collection<TopicDescription> descriptions) {
-        descriptions.forEach(td -> td.partitions().forEach(pi -> {
-            if (pi.leader() != null) {
-                mirrorCache.updateSourceClusterLeader(mirrorName, new TopicPartition(td.name(), pi.partition()),
-                        new MirrorLeaderCache.SourceClusterLeader(Optional.of(pi.leader()), pi.leaderEpoch().orElse(0)));
-            }
-        }));
+        descriptions.forEach(td -> td.partitions().forEach(pi ->
+                cacheSourceLeader(mirrorName, new TopicPartition(td.name(), pi.partition()), pi.leader(), pi.leaderEpoch())));
+    }
+
+    /** Caches the source leader of a partition, if it has one. */
+    private void cacheSourceLeader(String mirrorName, TopicPartition tp, Node leader, Optional<Integer> leaderEpoch) {
+        if (leader != null) {
+            mirrorCache.updateSourceLeader(mirrorName, tp,
+                    new MirrorMetadataCache.SourceClusterLeader(Optional.of(leader), leaderEpoch.orElse(0)));
+        }
     }
 
     record TimeoutHandler(Logger log, Meter errorMeter) implements ControllerRequestCompletionHandler {
