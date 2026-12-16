@@ -53,6 +53,15 @@ public class LogValidator {
     // matches the number of errors shown in the message built by processRecordErrors.
     static final int MAX_RECORD_ERRORS_PER_BATCH = 3;
 
+    // Cap on records in a single client-produced batch. Compressed batches can pack millions of
+    // minimal records into a payload that still fits max.message.bytes; materializing each as a
+    // Record object (and retaining them in validatedRecords on the rebuild path) can OOM the broker.
+    // The count is read from the v2 batch header before decompression, so oversize batches are
+    // rejected without allocating per-record objects. v0/v1 batches have no count field and are
+    // capped while iterating. The value matches MessageUtil.MAX_ARRAY_LENGTH / the default
+    // message.max.array.length used elsewhere to bound allocations from untrusted lengths.
+    static final int MAX_RECORDS_PER_BATCH = 1_000_000;
+
     public interface MetricsRecorder {
         void recordInvalidMagic();
 
@@ -85,6 +94,7 @@ public class LogValidator {
     private final int partitionLeaderEpoch;
     private final AppendOrigin origin;
     private final int maxRecordBodySize;
+    private final int maxRecordsPerBatch;
 
     public LogValidator(MemoryRecords records,
                         TopicPartition topicPartition,
@@ -100,7 +110,7 @@ public class LogValidator {
                         AppendOrigin origin) {
         this(records, topicPartition, time, sourceCompressionType, targetCompression, compactedTopic, toMagic,
             timestampType, timestampBeforeMaxMs, timestampAfterMaxMs, partitionLeaderEpoch, origin,
-            Records.SOFT_MAX_ARRAY_LENGTH);
+            Records.SOFT_MAX_ARRAY_LENGTH, MAX_RECORDS_PER_BATCH);
     }
 
     public LogValidator(MemoryRecords records,
@@ -116,6 +126,26 @@ public class LogValidator {
                         int partitionLeaderEpoch,
                         AppendOrigin origin,
                         int maxRecordBodySize) {
+        this(records, topicPartition, time, sourceCompressionType, targetCompression, compactedTopic, toMagic,
+            timestampType, timestampBeforeMaxMs, timestampAfterMaxMs, partitionLeaderEpoch, origin,
+            maxRecordBodySize, MAX_RECORDS_PER_BATCH);
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public LogValidator(MemoryRecords records,
+                        TopicPartition topicPartition,
+                        Time time,
+                        CompressionType sourceCompressionType,
+                        Compression targetCompression,
+                        boolean compactedTopic,
+                        byte toMagic,
+                        TimestampType timestampType,
+                        long timestampBeforeMaxMs,
+                        long timestampAfterMaxMs,
+                        int partitionLeaderEpoch,
+                        AppendOrigin origin,
+                        int maxRecordBodySize,
+                        int maxRecordsPerBatch) {
         this.records = records;
         this.topicPartition = topicPartition;
         this.time = time;
@@ -129,6 +159,7 @@ public class LogValidator {
         this.partitionLeaderEpoch = partitionLeaderEpoch;
         this.origin = origin;
         this.maxRecordBodySize = maxRecordBodySize;
+        this.maxRecordsPerBatch = maxRecordsPerBatch;
     }
 
     /**
@@ -203,12 +234,13 @@ public class LogValidator {
             partitionLeaderEpoch);
 
         for (RecordBatch batch : records.batches()) {
-            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, metricsRecorder);
+            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, maxRecordsPerBatch, metricsRecorder);
 
             List<ApiRecordError> recordErrors = new ArrayList<>(0);
             int recordIndex = 0;
             try (var iterator = batch.streamingIterator(BufferSupplier.NO_CACHING)) {
                 while (iterator.hasNext()) {
+                    ensureRecordCountWithinLimit(recordIndex, metricsRecorder);
                     Record record = iterator.next();
                     Optional<ApiRecordError> recordError = validateRecord(batch, topicPartition,
                         record, recordIndex, now, timestampType, timestampBeforeMaxMs, timestampAfterMaxMs, compactedTopic,
@@ -248,7 +280,7 @@ public class LogValidator {
         RecordBatch firstBatch = getFirstBatchAndMaybeValidateNoMoreBatches(records, CompressionType.NONE);
 
         for (MutableRecordBatch batch : records.batches()) {
-            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, metricsRecorder);
+            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, maxRecordsPerBatch, metricsRecorder);
 
             long maxBatchTimestamp = RecordBatch.NO_TIMESTAMP;
 
@@ -259,6 +291,7 @@ public class LogValidator {
             int recordIndex = 0;
             try (var iterator = batch.streamingIterator(BufferSupplier.NO_CACHING)) {
                 while (iterator.hasNext()) {
+                    ensureRecordCountWithinLimit(recordIndex, metricsRecorder);
                     Record record = iterator.next();
                     Optional<ApiRecordError> recordError = validateRecord(batch, topicPartition, record,
                         recordIndex, now, timestampType, timestampBeforeMaxMs, timestampAfterMaxMs, compactedTopic, metricsRecorder);
@@ -324,7 +357,6 @@ public class LogValidator {
 
         long maxTimestamp = RecordBatch.NO_TIMESTAMP;
         LongRef expectedInnerOffset = PrimitiveRef.ofLong(0);
-        List<Record> validatedRecords = new ArrayList<>();
 
         int uncompressedSizeInBytes = 0;
 
@@ -343,8 +375,16 @@ public class LogValidator {
         if (sourceCompressionType == CompressionType.NONE && firstBatch.isControlBatch())
             inPlaceAssignment = true;
 
+        // In-place v2 never rewrites records, so there is no need to retain them. Holding every
+        // PartialDefaultRecord from a compressed batch is what lets a high record count OOM the broker.
+        // v1 may flip inPlaceAssignment to false mid-loop when inner offsets are wrong, so those
+        // records must still be collected in case we have to rebuild.
+        boolean collectValidatedRecords = !inPlaceAssignment || firstBatch.magic() < RecordBatch.MAGIC_VALUE_V2;
+        List<Record> validatedRecords = new ArrayList<>();
+        int validatedRecordCount = 0;
+
         for (MutableRecordBatch batch : records.batches()) {
-            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, metricsRecorder);
+            validateBatch(topicPartition, firstBatch, batch, origin, toMagic, maxRecordsPerBatch, metricsRecorder);
             uncompressedSizeInBytes += AbstractRecords.recordBatchHeaderSizeInBytes(toMagic, batch.compressionType());
 
             // if we are on version 2 and beyond, and we know we are going for in place assignment,
@@ -360,6 +400,7 @@ public class LogValidator {
                 // this is a hot path and we want to avoid any unnecessary allocations.
                 int recordIndex = 0;
                 while (recordsIterator.hasNext()) {
+                    ensureRecordCountWithinLimit(recordIndex, metricsRecorder);
                     Record record = recordsIterator.next();
                     long expectedOffset = expectedInnerOffset.value++;
 
@@ -394,7 +435,9 @@ public class LogValidator {
                             break;
                     } else {
                         uncompressedSizeInBytes += record.sizeInBytes();
-                        validatedRecords.add(record);
+                        if (collectValidatedRecords)
+                            validatedRecords.add(record);
+                        validatedRecordCount++;
                     }
 
                     ++recordIndex;
@@ -413,7 +456,7 @@ public class LogValidator {
         } else {
             // we can update the batch only and write the compressed payload as is;
             // again we assume only one record batch within the compressed set
-            offsetCounter.value += validatedRecords.size();
+            offsetCounter.value += validatedRecordCount;
             // there is only one batch in this path, so last offset can be viewed as shallowOffsetOfMaxTimestamp
             long lastOffset = offsetCounter.value - 1;
             firstBatch.setLastOffset(lastOffset);
@@ -483,6 +526,7 @@ public class LogValidator {
                                       RecordBatch batch,
                                       AppendOrigin origin,
                                       byte toMagic,
+                                      int maxRecordsPerBatch,
                                       MetricsRecorder metricsRecorder) {
         // batch magic byte should have the same magic as the first batch
         if (firstBatch.magic() != batch.magic()) {
@@ -512,6 +556,12 @@ public class LogValidator {
                     metricsRecorder.recordInvalidOffset();
                     throw new InvalidRecordException("Inconsistent batch offset range [" + batch.baseOffset() + ", "
                         + batch.lastOffset() + "] and count of records " + count + " in topic partition " + topicPartition);
+                }
+
+                if (count > maxRecordsPerBatch) {
+                    metricsRecorder.recordInvalidOffset();
+                    throw new InvalidRecordException("Record batch has " + count + " records which exceeds the maximum of "
+                        + maxRecordsPerBatch + " in topic partition " + topicPartition);
                 }
             }
 
@@ -544,6 +594,19 @@ public class LogValidator {
      * @return an {@link ApiRecordError} with {@link Errors#INVALID_RECORD} if the record's offset delta does not match
      *         its index in the batch, otherwise an empty {@link Optional}
      */
+    /**
+     * Reject client batches whose record count exceeds {@link #maxRecordsPerBatch}. For magic v2 the
+     * header count is checked in {@link #validateBatch} before any records are materialized. v0/v1
+     * batches have no count field, so this is the only cap, applied as records are iterated.
+     */
+    private void ensureRecordCountWithinLimit(int recordIndex, MetricsRecorder metricsRecorder) {
+        if (origin == AppendOrigin.CLIENT && recordIndex >= maxRecordsPerBatch) {
+            metricsRecorder.recordInvalidOffset();
+            throw new InvalidRecordException("Record batch has more than " + maxRecordsPerBatch
+                + " records in topic partition " + topicPartition);
+        }
+    }
+
     private static Optional<ApiRecordError> validateOffsetDelta(TopicPartition topicPartition,
                                                                 RecordBatch batch,
                                                                 Record record,

@@ -34,6 +34,7 @@ import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.record.internal.RecordVersion;
+import org.apache.kafka.common.record.internal.Records;
 import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.internals.ByteBufferOutputStream;
@@ -237,6 +238,102 @@ public class LogValidatorTest {
                 PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
         assertTrue(e.getMessage().contains("exceeds the configured maximum record size"),
                 "expected the configured-maximum guard, got: " + e.getMessage());
+    }
+
+    /**
+     * Compressed produce validation must reject a batch whose record count exceeds the configured
+     * cap before materializing records into validatedRecords. The header count is trusted for v2,
+     * so a crafted gzip batch of many empty records is rejected from the count field alone.
+     */
+    @Test
+    public void testCompressedBatchExceedingMaxRecordsPerBatchIsRejected() {
+        MemoryRecords records = recordsWithNEmptyValues(RecordBatch.MAGIC_VALUE_V2, Compression.gzip().build(), 3);
+
+        InvalidRecordException e = assertThrows(InvalidRecordException.class, () ->
+            newLogValidator(records, CompressionType.GZIP, Compression.gzip().build(), 2)
+                .validateMessagesAndAssignOffsets(
+                    PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
+        assertTrue(e.getMessage().contains("exceeds the maximum of 2"),
+            "expected the record-count guard, got: " + e.getMessage());
+        assertTrue(metricsRecorder.recordInvalidOffsetCount > 0);
+    }
+
+    @Test
+    public void testUncompressedBatchExceedingMaxRecordsPerBatchIsRejected() {
+        MemoryRecords records = recordsWithNEmptyValues(RecordBatch.MAGIC_VALUE_V2, Compression.NONE, 3);
+
+        InvalidRecordException e = assertThrows(InvalidRecordException.class, () ->
+            newLogValidator(records, CompressionType.NONE, Compression.NONE, 2)
+                .validateMessagesAndAssignOffsets(
+                    PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
+        assertTrue(e.getMessage().contains("exceeds the maximum of 2"),
+            "expected the record-count guard, got: " + e.getMessage());
+    }
+
+    @Test
+    public void testCodecChangeBatchExceedingMaxRecordsPerBatchIsRejected() {
+        MemoryRecords records = recordsWithNEmptyValues(RecordBatch.MAGIC_VALUE_V2, Compression.gzip().build(), 3);
+
+        InvalidRecordException e = assertThrows(InvalidRecordException.class, () ->
+            newLogValidator(records, CompressionType.GZIP, Compression.NONE, 2)
+                .validateMessagesAndAssignOffsets(
+                    PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
+        assertTrue(e.getMessage().contains("exceeds the maximum of 2"),
+            "expected the record-count guard, got: " + e.getMessage());
+    }
+
+    @Test
+    public void testCompressedBatchAtMaxRecordsPerBatchIsAcceptedInPlace() {
+        MemoryRecords records = recordsWithNEmptyValues(RecordBatch.MAGIC_VALUE_V2, Compression.gzip().build(), 2);
+
+        ValidationResult result = newLogValidator(records, CompressionType.GZIP, Compression.gzip().build(), 2)
+            .validateMessagesAndAssignOffsets(
+                PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier());
+        assertFalse(result.messageSizeMaybeChanged());
+        checkOffsets(result.validatedRecords(), 0);
+    }
+
+    /**
+     * v0/v1 batches have no count field, so the cap is enforced while iterating the decompressed
+     * records. A v1 gzip batch with more records than the limit is rejected without rewriting.
+     */
+    @Test
+    public void testLegacyCompressedBatchExceedingMaxRecordsPerBatchIsRejected() {
+        MemoryRecords records = recordsWithNEmptyValues(RecordBatch.MAGIC_VALUE_V1, Compression.gzip().build(), 3);
+
+        InvalidRecordException e = assertThrows(InvalidRecordException.class, () ->
+            new LogValidator(
+                records, topicPartition, time, CompressionType.GZIP, Compression.gzip().build(), false,
+                RecordBatch.MAGIC_VALUE_V1, TimestampType.CREATE_TIME, 5000L, 5000L,
+                RecordBatch.NO_PARTITION_LEADER_EPOCH, AppendOrigin.CLIENT,
+                Records.SOFT_MAX_ARRAY_LENGTH, 2
+            ).validateMessagesAndAssignOffsets(
+                PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
+        assertTrue(e.getMessage().contains("more than 2 records"),
+            "expected the iterated record-count guard, got: " + e.getMessage());
+    }
+
+    /**
+     * The default cap is applied from the v2 header before decompression. A self-consistent
+     * header that declares MAX_RECORDS_PER_BATCH + 1 records is rejected even with no payload.
+     */
+    @Test
+    public void testDeclaredRecordCountAboveDefaultMaxIsRejected() {
+        int count = LogValidator.MAX_RECORDS_PER_BATCH + 1;
+        ByteBuffer buffer = ByteBuffer.allocate(DefaultRecordBatch.RECORD_BATCH_OVERHEAD);
+        DefaultRecordBatch.writeHeader(buffer, 0L, count - 1, DefaultRecordBatch.RECORD_BATCH_OVERHEAD,
+            RecordBatch.MAGIC_VALUE_V2, CompressionType.GZIP, TimestampType.CREATE_TIME,
+            0L, 0L, RecordBatch.NO_PRODUCER_ID, RecordBatch.NO_PRODUCER_EPOCH, RecordBatch.NO_SEQUENCE,
+            false, false, false, RecordBatch.NO_PARTITION_LEADER_EPOCH, count);
+        buffer.flip();
+        MemoryRecords records = MemoryRecords.readableRecords(buffer);
+
+        InvalidRecordException e = assertThrows(InvalidRecordException.class, () ->
+            newLogValidator(records, CompressionType.GZIP, Compression.gzip().build())
+                .validateMessagesAndAssignOffsets(
+                    PrimitiveRef.ofLong(0), metricsRecorder, RequestLocal.withThreadConfinedCaching().bufferSupplier()));
+        assertTrue(e.getMessage().contains("exceeds the maximum of " + LogValidator.MAX_RECORDS_PER_BATCH),
+            "expected the default record-count guard, got: " + e.getMessage());
     }
 
     @ParameterizedTest
@@ -1702,6 +1799,11 @@ public class LogValidatorTest {
     }
 
     private LogValidator newLogValidator(MemoryRecords records, CompressionType sourceCompression, Compression targetCompression) {
+        return newLogValidator(records, sourceCompression, targetCompression, LogValidator.MAX_RECORDS_PER_BATCH);
+    }
+
+    private LogValidator newLogValidator(MemoryRecords records, CompressionType sourceCompression, Compression targetCompression,
+                                         int maxRecordsPerBatch) {
         return new LogValidator(
             records,
             topicPartition,
@@ -1714,8 +1816,19 @@ public class LogValidatorTest {
             5000L,
             5000L,
             RecordBatch.NO_PARTITION_LEADER_EPOCH,
-            AppendOrigin.CLIENT
+            AppendOrigin.CLIENT,
+            Records.SOFT_MAX_ARRAY_LENGTH,
+            maxRecordsPerBatch
         );
+    }
+
+    private static MemoryRecords recordsWithNEmptyValues(byte magic, Compression compression, int numRecords) {
+        ByteBuffer buf = ByteBuffer.allocate(Math.max(512, numRecords * 64));
+        MemoryRecordsBuilder builder = MemoryRecords.builder(buf, magic, compression, TimestampType.CREATE_TIME, 0L);
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < numRecords; i++)
+            builder.appendWithOffset(i, now, null, new byte[0]);
+        return builder.build();
     }
 
     // Writes the records by hand because MemoryRecordsBuilder rejects non-increasing offsets. The header is
