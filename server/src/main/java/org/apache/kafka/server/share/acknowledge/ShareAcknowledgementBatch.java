@@ -33,6 +33,16 @@ public record ShareAcknowledgementBatch(
     long lastOffset,
     List<Byte> acknowledgeTypes
 ) {
+    /**
+     * Maximum number of per-offset acknowledgement types accepted in one batch.
+     * <p>
+     * This matches the upper bound of {@code group.share.max.partition.max.record.locks}
+     * (10,000). A legitimate per-offset acknowledgement cannot exceed the number of record
+     * locks held for the share partition. A batch with a single acknowledge type still
+     * covers its whole offset span and is not subject to this limit.
+     */
+    public static final int MAX_ACKNOWLEDGE_TYPES_PER_BATCH = 10_000;
+
     @Override
     public String toString() {
         return "ShareAcknowledgementBatch(" +

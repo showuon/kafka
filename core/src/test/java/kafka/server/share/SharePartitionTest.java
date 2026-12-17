@@ -10332,10 +10332,25 @@ public class SharePartitionTest {
     }
 
     @Test
-    public void testFetchAckTypeMapForBatch() {
+    public void testValidateAcknowledgeTypes() {
         ShareAcknowledgementBatch batch = mock(ShareAcknowledgementBatch.class);
         when(batch.acknowledgeTypes()).thenReturn(List.of((byte) -1));
-        assertThrows(IllegalArgumentException.class, () -> SharePartition.fetchAckTypeMapForBatch(batch));
+        assertThrows(IllegalArgumentException.class, () -> SharePartition.validateAcknowledgeTypes(batch));
+    }
+
+    @Test
+    public void testAcknowledgeRejectsOversizedBatchWithoutCachedState() {
+        SharePartition sharePartition = SharePartitionBuilder.builder().withState(SharePartitionState.ACTIVE).build();
+        int size = ShareAcknowledgementBatch.MAX_ACKNOWLEDGE_TYPES_PER_BATCH + 1;
+        List<Byte> acknowledgeTypes = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            acknowledgeTypes.add(AcknowledgeType.ACCEPT.id);
+        }
+        CompletableFuture<Void> ackResult = sharePartition.acknowledge(
+            MEMBER_ID,
+            List.of(new ShareAcknowledgementBatch(0, size - 1L, acknowledgeTypes)));
+        assertTrue(ackResult.isCompletedExceptionally());
+        assertFutureThrows(InvalidRequestException.class, ackResult);
     }
 
     @Test

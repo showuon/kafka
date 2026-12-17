@@ -14971,6 +14971,27 @@ class KafkaApisTest extends Logging {
     assertEquals(alterShareGroupOffsetsResponseData, response.data)
   }
 
+  @Test
+  def testValidateAcknowledgementBatchesRejectsOversizedPerOffsetBatch(): Unit = {
+    kafkaApis = createKafkaApis()
+    val tp = new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("topic", 0))
+    val oversized = ShareAcknowledgementBatch.MAX_ACKNOWLEDGE_TYPES_PER_BATCH + 1
+    val acknowledgeTypes = new util.ArrayList[java.lang.Byte]()
+    (0 until oversized).foreach(_ => acknowledgeTypes.add(AcknowledgeType.ACCEPT.id))
+    val lastOffset = oversized - 1L
+    val ackMap = mutable.Map(tp -> util.List.of(new ShareAcknowledgementBatch(0, lastOffset, acknowledgeTypes)))
+    val erroneous: mutable.Map[TopicIdPartition, ShareAcknowledgeResponseData.PartitionData] = mutable.Map()
+    val errorSet = kafkaApis.validateAcknowledgementBatches(ackMap, erroneous, supportsRenewAcknowledgements = true, isRenewAck = false)
+    assertEquals(1, errorSet.size)
+    assertTrue(errorSet.contains(tp))
+    assertEquals(Errors.INVALID_REQUEST.code, erroneous(tp).errorCode)
+
+    val singleTypeLargeSpan = mutable.Map(tp -> util.List.of(new ShareAcknowledgementBatch(0, lastOffset, util.List.of(AcknowledgeType.ACCEPT.id))))
+    val singleTypeErroneous: mutable.Map[TopicIdPartition, ShareAcknowledgeResponseData.PartitionData] = mutable.Map()
+    val singleTypeErrors = kafkaApis.validateAcknowledgementBatches(singleTypeLargeSpan, singleTypeErroneous, supportsRenewAcknowledgements = true, isRenewAck = false)
+    assertEquals(0, singleTypeErrors.size)
+  }
+
   @ParameterizedTest
   @CsvSource(value = Array("1,true,true", "1,false,true", "2,true,false", "2,false,true"))
   def testValidateAcknowledgementBatchesForRenew(version: Short, isRenew: Boolean, shouldFail: Boolean): Unit = {
