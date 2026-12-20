@@ -306,6 +306,7 @@ public class ClusterMirrorCoordinatorService implements ClusterMirrorCoordinator
         properties.put(TopicConfig.SEGMENT_BYTES_CONFIG, mirrorConfig.stateTopicSegmentBytes());
         properties.put(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, mirrorConfig.stateTopicMinISR());
         properties.put(TopicConfig.RETENTION_MS_CONFIG, -1);
+        properties.put(TopicConfig.UNCLEAN_LEADER_ELECTION_ENABLE_CONFIG, "false");
         return properties;
     }
 

@@ -104,6 +104,7 @@ public interface ClusterMirrorCoordinator {
      *   <li>segment.bytes (from mirror.state.topic.segment.bytes config)</li>
      *   <li>min.insync.replicas (from mirror.state.topic.min.isr config)</li>
      *   <li>retention.ms=-1 (infinite retention)</li>
+     *   <li>unclean.leader.election.enable=false (disables unclean leader election at the topic level)</li>
      * </ul>
      *
      * @return topic configuration properties for the mirror state topic
